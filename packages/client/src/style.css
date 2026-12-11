@@ -676,6 +676,14 @@ input:focus {
   pointer-events: none;
 }
 
+/* Holding the mouse and sweeping across the hand selects cards, so in play a drag never highlights
+   text, even when it starts just off a card. Safari still needs the prefix. */
+.game,
+#labels {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 /* A small, quiet indicator: pool size, the round's rank, and leave. */
 .hud-top {
   position: absolute;

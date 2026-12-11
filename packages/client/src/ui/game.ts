@@ -12,6 +12,8 @@ import type { Feed, FeedItem } from './feed.js';
 const HAND_ROW = 8;
 /** Pixels between the points checked along a sweep across the hand: well under a card's width. */
 const SWEEP_STEP = 8;
+/** Two presses on the same card within this many milliseconds are a double press. */
+const DOUBLE_PRESS_MS = 400;
 
 /** The in-game HUD: your hand, building a play (with stacking), the actions, and what just happened. */
 export class GameScreen implements Screen {
@@ -40,8 +42,14 @@ export class GameScreen implements Screen {
   /** A card waiting for the player to pick what to hide it under. */
   private stackPick: string | null = null;
   private menuFor: string | null = null;
-  /** A press held on the hand: the card it began on, whether it is selecting cards or taking them back, and where the pointer was last. */
-  private sweep: { from: string; select: boolean; x: number; y: number } | null = null;
+  /**
+   * A press held on the hand: the card it began on, the cards it acts on there (that card, or all
+   * of its rank for a double press), whether it is selecting cards or taking them back, and where
+   * the pointer was last.
+   */
+  private sweep: { from: string; ids: string[]; select: boolean; x: number; y: number } | null = null;
+  /** The last press on a hand card and what it did, to tell a double press from two single ones. */
+  private lastPress: { id: string; at: number; select: boolean } | null = null;
   private wasMyTurn = false;
   private wasInspecting = false;
   private turnTotal = 30_000;
@@ -119,11 +127,14 @@ export class GameScreen implements Screen {
     return [...this.stacks].filter(([, under]) => under === id).map(([hidden]) => hidden);
   }
 
-  /** Selects a card, or takes it back. Does nothing if it is already that way. */
-  private setSelected(id: string, select: boolean): void {
-    if (this.selected.includes(id) === select) return;
-    if (select) this.selected.push(id);
-    else this.drop(id);
+  /** Selects cards, or takes them back. Does nothing if they are all already that way. */
+  private setSelected(ids: readonly string[], select: boolean): void {
+    const changing = ids.filter((id) => this.selected.includes(id) !== select);
+    if (changing.length === 0) return;
+    for (const id of changing) {
+      if (select) this.selected.push(id);
+      else this.drop(id);
+    }
     this.stackPick = null;
     this.menuFor = null;
     sound.cardTap();
@@ -136,15 +147,37 @@ export class GameScreen implements Screen {
     return el && this.hand.contains(el) ? el.dataset.id : undefined;
   }
 
+  /** Every card in the hand of the same rank as this one, from either deck in x2 mode, in hand order. */
+  private sameRank(id: string): string[] {
+    const hand = store.game?.view.hand ?? [];
+    const rank = hand.find((c) => c.id === id)?.rank;
+    return sortHand(hand)
+      .filter((c) => c.rank === rank)
+      .map((c) => c.id);
+  }
+
   // Pressing a card selects it (or takes it back); holding and sweeping does the same to every
-  // card crossed. The hand is redrawn as it changes, so the hand itself keeps hold of the pointer.
+  // card crossed. Pressing it twice quickly selects every card of its rank instead. The hand is
+  // redrawn as it changes, so the hand itself keeps hold of the pointer.
   private readonly onHandDown = (e: PointerEvent): void => {
     const id = e.button === 0 ? this.cardAt(e.clientX, e.clientY) : undefined;
     if (!id) return;
-    this.sweep = { from: id, select: !this.selected.includes(id), x: e.clientX, y: e.clientY };
+    const last = this.lastPress;
+    let ids = [id];
+    let select = !this.selected.includes(id);
+    if (last?.id === id && e.timeStamp - last.at < DOUBLE_PRESS_MS) {
+      // The first press already flipped this card, so look at the others: the rank is taken back
+      // only if all of it was selected to begin with, and selected in full otherwise.
+      ids = this.sameRank(id);
+      select = last.select || !ids.every((other) => other === id || this.selected.includes(other));
+      this.lastPress = null;
+    } else {
+      this.lastPress = { id, at: e.timeStamp, select };
+    }
+    this.sweep = { from: id, ids, select, x: e.clientX, y: e.clientY };
     this.hand.setPointerCapture(e.pointerId);
     // A finger may be starting a scroll instead, so its first card waits until it lifts or moves on.
-    if (e.pointerType !== 'touch') this.setSelected(id, this.sweep.select);
+    if (e.pointerType !== 'touch') this.setSelected(ids, select);
   };
 
   private readonly onHandMove = (e: PointerEvent): void => {
@@ -157,15 +190,17 @@ export class GameScreen implements Screen {
     for (let i = 1; i <= steps; i++) {
       const id = this.cardAt(sweep.x + (dx * i) / steps, sweep.y + (dy * i) / steps);
       if (!id || id === sweep.from) continue;
-      this.setSelected(sweep.from, sweep.select);
-      this.setSelected(id, sweep.select);
+      this.lastPress = null; // a sweep is not half of a double press
+      this.setSelected(sweep.ids, sweep.select);
+      this.setSelected([id], sweep.select);
     }
     sweep.x = e.clientX;
     sweep.y = e.clientY;
   };
 
   private readonly onHandUp = (e: PointerEvent): void => {
-    if (this.sweep && e.type === 'pointerup') this.setSelected(this.sweep.from, this.sweep.select);
+    if (e.type === 'pointercancel') this.lastPress = null; // nor is a press that turned into a scroll
+    else if (this.sweep) this.setSelected(this.sweep.ids, this.sweep.select);
     this.sweep = null;
   };
 
